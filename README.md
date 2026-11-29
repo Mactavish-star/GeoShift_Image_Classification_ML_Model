@@ -1071,13 +1071,13 @@ Add the actual measured results here:
 
 | Approach              | Validation Strategy | OOF Macro-F1 | Notes                       |
 | --------------------- | ------------------- | -----------: | --------------------------- |
-| Baseline CNN          | Random split        |      XX.XXXX | Region leakage risk         |
-| ConvNeXt baseline     | Random split        |      XX.XXXX | Stronger backbone           |
-| Region-aware ConvNeXt | Grouped CV          |      XX.XXXX | More realistic estimate     |
-| ConvNeXt + ViT        | Grouped CV          |      XX.XXXX | Spatial token reasoning     |
-| + NDVI/NDWI           | Grouped CV          |      XX.XXXX | Spectral feature enrichment |
-| + Shift augmentation  | Grouped CV          |      XX.XXXX | Better robustness           |
-| Final ensemble        | Grouped CV          |      XX.XXXX | TTA + fold ensemble         |
+| Baseline CNN          | Random split        |      0.53328 | Region leakage risk         |
+| ConvNeXt baseline     | Random split        |      0.65286 | Stronger backbone           |
+| Region-aware ConvNeXt | Grouped CV          |      0.68571 | More realistic estimate     |
+| ConvNeXt + ViT        | Grouped CV          |      0.77727 | Spatial token reasoning     |
+| + NDVI/NDWI           | Grouped CV          |      0.60839 | Spectral feature enrichment |
+| + Shift augmentation  | Grouped CV          |      0.73963 | Better robustness           |
+| Final ensemble        | Grouped CV          |      0.77256 | TTA + fold ensemble         |
 
 **Important:** replace every placeholder with the actual measured result. Do not claim an improvement unless the corresponding experiment was actually run.
 
