@@ -1,767 +1,375 @@
-# GeoShift — Region-Aware Multispectral Image Classification
+# GeoShift: Region-Aware Multispectral Image Classification
 
-> **A region-shift-robust classification pipeline for 64×64 multispectral imagery using ConvNeXt-Tiny + Vision Transformer**
+A classification pipeline for 64×64 multispectral land-cover imagery, built to hold up under geographic distribution shift. It uses a ConvNeXt-Tiny backbone with a Vision Transformer head.
 
-## Overview
+---
 
-GeoShift is a six-class land-cover image classification problem based on small multispectral image patches.
+## Table of Contents
 
-The six classes are:
+1. [Overview](#1-overview)
+2. [Solution Summary](#2-solution-summary)
+3. [Development Log: What Did Not Work](#3-development-log-what-did-not-work)
+4. [Methodology](#4-methodology)
+5. [Training Procedure](#5-training-procedure)
+6. [Inference and Post-Processing](#6-inference-and-post-processing)
+7. [Getting Started](#7-getting-started)
+8. [Configuration Reference](#8-configuration-reference)
+9. [Results](#9-results)
+10. [Error Analysis](#10-error-analysis)
+11. [Key Findings](#11-key-findings)
+12. [Limitations](#12-limitations)
+13. [Reproducibility](#13-reproducibility)
+14. [Summary](#14-summary)
+
+---
+
+## 1. Overview
+
+### 1.1 Task
+
+GeoShift is a six-class land-cover classification problem on small multispectral image patches.
 
 | Class ID | Class         |
 | -------: | ------------- |
-|        0 | Forest        |
-|        1 | Shrubland     |
-|        2 | Grassland     |
-|        3 | Cropland      |
-|        4 | Built-up      |
-|        5 | Water/Wetland |
+| 0        | Forest        |
+| 1        | Shrubland     |
+| 2        | Grassland     |
+| 3        | Cropland      |
+| 4        | Built-up      |
+| 5        | Water/Wetland |
 
-Each sample is a **64×64 four-band multispectral image** containing:
+### 1.2 Input Data
 
-* Blue
-* Green
-* Red
-* Near Infrared (NIR)
+Each sample is a 64×64 image with four spectral bands: Blue, Green, Red and Near Infrared (NIR).
 
-The primary evaluation metric is **Macro-F1**.
+### 1.3 Evaluation Metric
 
-The central challenge is not merely classifying the training distribution. The competition is designed around **geographic distribution shift**, so the model must generalise to regions that may not have been represented during training.
+The primary metric is **Macro-F1**.
 
-This led us to design the solution around the following principle:
+### 1.4 Core Challenge
 
-> **Validation, feature representation, augmentation and inference should all reflect the geographic shift present in the competition.**
+The competition is built around **geographic distribution shift**. A model has to generalise to regions that may not appear in the training data, so fitting the training distribution is not enough.
 
----
+### 1.5 Design Principle
 
-## My Approach
-
-The final system combines five major ideas:
-
-```text
-                    GeoShift Pipeline
-                           │
-            ┌──────────────┴──────────────┐
-            │                             │
-     Region-aware CV              Multispectral features
-            │                             │
-            ▼                             ▼
- StratifiedGroupKFold               B,G,R,NIR
-  by geographic region                 +
-                                      NDVI
-                                      NDWI
-            │                             │
-            └──────────────┬──────────────┘
-                           ▼
-                 ConvNeXt-Tiny Backbone
-                           │
-                           ▼
-                    Spatial tokens
-                           │
-                           ▼
-                Vision Transformer Head
-                           │
-                           ▼
-               6-class classification
-                           │
-          ┌────────────────┼────────────────┐
-          ▼                ▼                ▼
-      EMA weights     8-way TTA       Fold ensemble
-          │                │                │
-          └────────────────┴────────────────┘
-                           ▼
-                    OOF predictions
-                           │
-                           ▼
-                  Class-bias tuning
-                           │
-                           ▼
-                     Submission
-```
-
-The final implementation is contained in:
-
-```text
-src/geoshift_convnext_vit_v2.py
-```
+Every stage of the pipeline is designed to reflect this shift: validation, feature representation, augmentation and inference.
 
 ---
 
-## What Did Not Work?
+## 2. Solution Summary
 
-One of the main lessons from this competition was that increasing model complexity alone did not solve the problem.
+### 2.1 Core Components
 
-My model development therefore focused on identifying **why earlier approaches were failing**.
+| Component                    | Description                                                                      |
+| ---------------------------- | -------------------------------------------------------------------------------- |
+| Region-aware validation      | StratifiedGroupKFold with geographic region as the grouping variable            |
+| Multispectral representation | Blue, Green, Red and NIR bands plus derived NDVI and NDWI indices               |
+| Spatial feature reasoning    | ConvNeXt-Tiny features converted to spatial tokens and processed by a Transformer |
+| Shift-oriented augmentation  | Geometric and radiometric transformations that simulate regional variation       |
+| Ensemble inference           | EMA weights, 8-way test-time augmentation and a five-fold ensemble               |
 
----
+### 2.2 Pipeline Stages
 
-### Random 80/20 Validation
+1. Load raw data and extract region identifiers.
+2. Split the data into five folds with StratifiedGroupKFold.
+3. For each fold, compute normalisation statistics from the training samples only.
+4. Train the ConvNeXt + ViT model with augmentation.
+5. Track an EMA copy of the model and keep the best EMA checkpoint.
+6. Generate out-of-fold (OOF) predictions and run error analysis.
+7. Tune class-bias offsets on the OOF predictions.
+8. Predict on the test set with 8-way test-time augmentation.
+9. Average the predictions across folds.
+10. Write the submission files.
 
-#### Initial approach
+### 2.3 Source Location
 
-A conventional random train/validation split was initially considered.
-
-```text
-Random 80%
-   │
-   ├── Train
-   │
-   └── Validation
-```
-
-#### Problem
-
-Samples from the same geographic region can appear in both sets.
-
-That means the validation set can contain regional characteristics already represented during training.
-
-For a geographic-shift problem, this can produce an overly optimistic estimate of generalisation.
-
-#### Change
-
-The final pipeline uses:
-
-```text
-StratifiedGroupKFold
-```
-
-with geographic region as the grouping variable.
-
-Therefore:
-
-```text
-Validation regions
-        ∩
-Training regions
-        =
-        ∅
-```
-
-The uploaded implementation explicitly extracts region identifiers and uses them as groups in `StratifiedGroupKFold`.
-
-#### Lesson
-
-In GeoShift, validation strategy is part of the model design.
-
----
-# Various Questions and Explanations Answered:
-I have worked on this problem statement for past week, I have faced a lot of failures especially when I am trusting my intuition. I am keeping log here, because I feel that failures which made me to give a stronger model is also as important in this competition. These are the questions which I made-up to explain the complexity of my problem
-
-### 4. Why a Standard CNN Was Not Enough
-
-The problem contains two different kinds of information:
-
-#### Local information
-
-Examples:
-
-* textures
-* edges
-* spectral patterns
-* small spatial structures
-
-#### Spatial context
-
-Examples:
-
-* arrangement of vegetation
-* boundaries between land-cover types
-* relationships between different spatial regions
-
-A conventional CNN/GAP pipeline compresses spatial information aggressively before classification.
-
-We therefore investigated a design where convolutional features are converted into spatial tokens and processed by a Transformer.
+The final implementation is in `src/geoshift_convnext_vit_v2.py`.
 
 ---
 
-### Why the Original ConvNeXt + ViT Arrangement Was Weak
+## 3. Development Log: What Did Not Work
 
-A particularly important issue was discovered in the feature extraction stage.
+I worked on this problem for about a week, and many early decisions based on intuition turned out to be wrong. This section records those failures, because they shaped the final model as much as the successes did. Each entry gives the initial approach, the problem found and the change made.
 
-With a 64×64 input, using the full ConvNeXt backbone resulted in a very small spatial representation at the point where the Transformer receives its tokens.
+### 3.1 Random 80/20 Validation
 
-The earlier pipeline effectively produced:
+**Initial approach.** A conventional random train/validation split.
 
-```text
-2 × 2 spatial feature map
-        ↓
-4 spatial tokens
-```
+**Problem.** Samples from the same geographic region can land in both sets. The validation set then contains regional characteristics the model has already seen, which gives an over-optimistic estimate of generalisation in a geographic-shift problem.
 
-The problem is that the Transformer then has almost no spatial structure to model.
+**Change.** The pipeline now uses StratifiedGroupKFold with geographic region as the group. Training and validation regions never overlap in any fold. The code extracts region identifiers explicitly and passes them as groups.
 
-In addition, the deeper backbone provides additional capacity that can make it easier for the model to learn region-specific signatures rather than useful transferable features.
+**Lesson.** In GeoShift, the validation strategy is part of the model design.
 
-The final implementation therefore stops at **ConvNeXt stage 3**.
+### 3.2 Standard CNN with Global Average Pooling
 
-For the default configuration this produces:
+**Initial approach.** A conventional CNN followed by global average pooling (GAP).
 
-```text
-4 × 4 feature map
-        ↓
-16 spatial tokens
-```
+**Problem.** The task depends on two kinds of information:
 
-The uploaded source explicitly describes this motivation and contrasts it with the previous 2×2 representation.
+| Type              | Examples                                                                   |
+| ----------------- | -------------------------------------------------------------------------- |
+| Local information | Textures, edges, spectral patterns, small spatial structures               |
+| Spatial context   | Arrangement of vegetation, land-cover boundaries, relationships between areas |
 
-#### Alternative tested
+A CNN with GAP compresses spatial information aggressively before classification, which discards most of the spatial context.
 
-A higher-resolution configuration is also available:
+**Change.** Convolutional features are converted into spatial tokens and processed by a Transformer.
 
-```text
-stem_stride = 2
-```
+### 3.3 Original ConvNeXt + ViT Arrangement
 
-which increases the spatial feature map to:
+**Initial approach.** The full ConvNeXt backbone feeding the Transformer head.
 
-```text
-8 × 8 = 64 tokens
-```
+**Problem.** With a 64×64 input, the full backbone produces a 2×2 feature map, which gives the Transformer only 4 tokens. It has almost no spatial structure to model. The deeper backbone also adds capacity that makes it easier to learn region-specific signatures instead of transferable features.
 
-#### This is provided as the `hires` experiment preset.
+**Change.** The backbone stops after ConvNeXt stage 3, which produces a 4×4 feature map and 16 spatial tokens.
 
-### Why RGB-Only Representation Was Insufficient
+**Alternative tested.** Setting `stem_stride = 2` raises the feature map to 8×8, or 64 tokens. This is available as the `hires` preset.
 
-The dataset contains four spectral bands rather than ordinary RGB.
+### 3.4 RGB-Only Representation
 
-Using only RGB discards information contained in NIR.
+**Initial approach.** Treating the input as ordinary RGB imagery.
 
-The final model therefore operates directly on:
+**Problem.** This discards the NIR band, which carries information that RGB does not.
 
-```text
-Blue
-Green
-Red
-NIR
-```
+**Change.** The model takes all four bands directly and can optionally add two physically meaningful spectral indices (see Section 4.1).
 
-and optionally derives two additional physically meaningful spectral indices.
+### 3.5 Standard Augmentation
 
----
+**Initial approach.** Ordinary image augmentation, which mainly covers spatial variation.
 
-### Feature Engineering
+**Problem.** Geographic shift also changes illumination, sensor response, scene brightness, per-band intensity and regional imaging conditions. A model that relies on these radiometric properties can learn region-specific shortcuts.
 
-#### NDVI
+**Change.** A radiometric augmentation stage was added to simulate this variation (see Section 4.2).
 
-```text
-NDVI = (NIR - Red) / (NIR + Red + ε)
-```
+### 3.6 Weighted Cross-Entropy
 
-NDVI provides an explicit vegetation-related spectral relationship.
+**Initial approach.** Weighted cross-entropy to handle class imbalance.
 
-#### NDWI
+**Problem.** The metric is Macro-F1, so the goal is balanced per-class decision boundaries rather than simple reweighting.
 
-```text
-NDWI = (Green - NIR) / (Green + NIR + ε)
-```
+**Change.** The default loss is now logit-adjusted cross-entropy with label smoothing. Weighted cross-entropy remains available for comparison (see Section 4.5).
 
-NDWI provides additional information useful for distinguishing water and related land-cover conditions.
+### 3.7 Learning-Rate Plateau Bug
 
-The final model therefore uses:
+**Initial approach.** A cosine schedule combined with plateau-based learning-rate reduction.
 
-```text
-B + G + R + NIR + NDVI + NDWI
-```
+**Problem.** Each epoch recomputed the learning rate from the base cosine schedule, which overwrote any plateau reduction. The intended reduction never persisted.
 
-when:
-
-```python
-use_indices = True
-```
-
-The actual implementation constructs these channels directly in the training pipeline.
-
----
-
-### Why Standard Augmentation Was Not Enough
-
-Ordinary image augmentation mainly addresses spatial variation.
-
-However, geographic shift can also produce differences in:
-
-* illumination
-* sensor response
-* scene brightness
-* per-band intensity
-* regional imaging conditions
-
-A model that relies too strongly on these radiometric properties can learn region-specific shortcuts.
-
-Therefore, augmentation was designed specifically to simulate this type of variation.
-
----
-
-### Shift-Oriented Data Augmentation
-
-The training pipeline performs augmentation directly on tensors.
-
-### Geometric augmentation
-
-The complete 8-way dihedral group is used:
-
-```text
-4 rotations × optional horizontal flip(probable consequence) = 8 transformations
-```
-
-Random zoom / translation crops are also applied.
-
-#### Radiometric augmentation
-
-The model receives:
-
-* global gain jitter
-* per-channel gain jitter
-* additive per-channel bias
-* Gaussian noise
-* clipping
-
-#### Regularisation
-
-Low-probability:
-
-* MixUp
-* CutMix
-
-are applied after the image-level transformation stage.
-
-These operations are intended to reduce dependence on superficial regional characteristics.
-
-#### The actual implementation performs these transformations on the GPU.
-
-### Loss Function: Why Weighted Cross-Entropy Was Reconsidered
-
-The dataset contains multiple classes with unequal representation.
-
-A direct approach is weighted cross-entropy.
-
-However, because the competition metric is Macro-F1, My objective is to improve balanced per-class decision boundaries.
-
-The final configuration therefore uses:
-
-```text
-Logit-adjusted Cross-Entropy
-+
-Label smoothing
-```
-
-instead of the earlier weighted-CE approach.
-
-The implementation keeps weighted cross-entropy as an experimental alternative via:
-
-```python
-loss_mode = "weighted_ce"
-```
-
-while the default is:
-
-```python
-loss_mode = "logit_adjusted"
-```
-
-#### The two loss modes are implemented in the same training code for controlled comparison.
-
-### Optimisation Problems Discovered During Development
-
-Another issue was not model architecture but optimisation behaviour.
-
-The earlier learning-rate plateau mechanism was effectively overwritten when the next epoch recomputed the learning rate from the base cosine schedule.
-
-Therefore, the intended plateau reduction did not persist.
-
-The final implementation introduced a persistent learning-rate multiplier:
+**Change.** A persistent multiplier was introduced:
 
 ```text
 LR = base_LR × cosine_factor × plateau_scale
 ```
 
-where:
-
-```text
-plateau_scale
-```
-
-is reduced when validation Macro-F1 stops improving.
-
-This bug is explicitly documented in the source.
+`plateau_scale` is reduced whenever validation Macro-F1 stops improving and keeps its value across epochs. The bug and the fix are documented in the source.
 
 ---
 
-## Final Model Architecture
+## 4. Methodology
 
-The final default model is:
+### 4.1 Input Features
+
+When `use_indices = True`, the model receives six channels.
+
+| Channel | Source  | Purpose                                         |
+| ------- | ------- | ----------------------------------------------- |
+| Blue    | Raw     | Visible spectrum                                |
+| Green   | Raw     | Visible spectrum                                |
+| Red     | Raw     | Visible spectrum                                |
+| NIR     | Raw     | Vegetation and water response                   |
+| NDVI    | Derived | Explicit vegetation signal                      |
+| NDWI    | Derived | Separating water and wet land-cover conditions |
+
+The indices are computed as follows, where ε is a small constant for numerical stability:
 
 ```text
-Input
-64 × 64 × 6
-(B, G, R, NIR, NDVI, NDWI)
-        │
-        ▼
-Modified ConvNeXt-Tiny stem
-        │
-        ▼
-ConvNeXt stages 1–3
-        │
-        ▼
-4 × 4 × 384 feature map
-        │
-        ▼
-16 spatial tokens
-        │
-        ▼
-LayerNorm
-        │
-        ▼
-Linear token projection
-        │
-        ▼
-[CLS] token
-+
-positional embeddings
-        │
-        ▼
-2-layer Transformer encoder
-        │
-        ▼
-LayerNorm
-        │
-        ▼
-MLP classification head
-        │
-        ▼
-6 logits
+NDVI = (NIR - Red) / (NIR + Red + ε)
+NDWI = (Green - NIR) / (Green + NIR + ε)
 ```
 
-The source dynamically determines the feature-map shape from the selected ConvNeXt stages rather than hard-coding the spatial dimensions.
+The indices are constructed directly in the training pipeline.
+
+### 4.2 Shift-Oriented Augmentation
+
+All augmentation is applied to tensors on the GPU.
+
+| Category       | Techniques                                                                          |
+| -------------- | ----------------------------------------------------------------------------------- |
+| Geometric      | Full 8-way dihedral group (four rotations, each with or without a horizontal flip); random zoom and translation crops |
+| Radiometric    | Global gain jitter, per-channel gain jitter, additive per-channel bias, Gaussian noise, clipping |
+| Regularisation | Low-probability MixUp and CutMix, applied after the image-level transformations     |
+
+The aim is to reduce dependence on superficial regional characteristics.
+
+### 4.3 Model Architecture
+
+| Stage | Component                  | Output                                    |
+| ----: | -------------------------- | ----------------------------------------- |
+| 1     | Input                      | 64 × 64 × 6 (B, G, R, NIR, NDVI, NDWI)    |
+| 2     | Modified ConvNeXt-Tiny stem | Multispectral stem features              |
+| 3     | ConvNeXt stages 1 to 3     | 4 × 4 × 384 feature map                   |
+| 4     | Tokenisation               | 16 spatial tokens                         |
+| 5     | LayerNorm and linear projection | Projected tokens                      |
+| 6     | CLS token and positional embeddings | 17-token sequence                 |
+| 7     | Transformer encoder        | 2 layers                                  |
+| 8     | LayerNorm and MLP head     | 6 class logits                            |
+
+The feature-map shape is determined at runtime from the selected ConvNeXt stages rather than hard-coded.
+
+### 4.4 Pretrained Weight Adaptation
+
+The pretrained ConvNeXt stem expects three RGB channels, while this input has four or six. The first convolution is therefore replaced and initialised as follows:
+
+| Input channel | Initialisation                        |
+| ------------- | ------------------------------------- |
+| Blue, Green, Red | Matching pretrained RGB filters    |
+| NIR           | Mean of the pretrained filters        |
+| NDVI, NDWI    | Small initial weights                 |
+
+This keeps the useful pretrained representations without treating the multispectral input as an entirely new problem.
+
+### 4.5 Loss Function
+
+| Mode             | Setting                       | Status       |
+| ---------------- | ----------------------------- | ------------ |
+| Logit-adjusted CE with label smoothing | `loss_mode = "logit_adjusted"` | Default      |
+| Weighted CE      | `loss_mode = "weighted_ce"`   | Experimental |
+
+Both modes live in the same training code for controlled comparison.
 
 ---
 
-## Pretrained Weight Adaptation
+## 5. Training Procedure
 
-The original ConvNeXt model expects three RGB channels.
+### 5.1 Per-Fold Workflow
 
-My input contains four or six channels.
+Each fold follows the same steps:
 
-The first convolution is therefore replaced.
+1. Split the data by region.
+2. Compute normalisation statistics from the training samples only.
+3. Build the model.
+4. Initialise the optimiser.
+5. Train with augmentation.
+6. Update the EMA model.
+7. Evaluate validation Macro-F1.
+8. Save the best EMA checkpoint.
+9. Generate OOF predictions.
+10. Generate test probabilities.
 
-The pretrained RGB filters are transferred into the corresponding multispectral channels, while the additional NIR/index channels receive smaller initial weights.
+The training loop uses mixed precision when CUDA is available, along with gradient clipping, EMA and early stopping.
 
-Conceptually:
+### 5.2 Exponential Moving Average
 
-```text
-Pretrained RGB convolution
-          │
-          ▼
-Modified multispectral stem
+The pipeline keeps an exponential moving average of the model weights and validates with the EMA model instead of the instantaneous weights. This gives a more stable view of the model across updates. The EMA decay is warmed up during early training so that the full decay is not applied to randomly initialised weights.
 
-RGB → corresponding spectral channels
-NIR → mean pretrained filter
-NDVI/NDWI → small initial weights
-```
-
-This allows us to retain useful pretrained representations without treating the multispectral image as an entirely new problem.
-
----
-
-## Training Methodology
-
-Each fold follows the same procedure.
-
-```text
-1. Split by region
-       ↓
-2. Compute train-only normalization statistics
-       ↓
-3. Build model
-       ↓
-4. Initialise optimizer
-       ↓
-5. Train with augmentation
-       ↓
-6. Update EMA model
-       ↓
-7. Evaluate validation Macro-F1
-       ↓
-8. Save best EMA checkpoint
-       ↓
-9. Generate OOF predictions
-       ↓
-10. Generate test probabilities
-```
-
-Normalization statistics are calculated separately for each fold using only the training samples.
-
-#### The training loop uses mixed precision when CUDA is available, gradient clipping, EMA and early stopping.
-
-### Why EMA Is Used
-
-Instead of relying directly on the instantaneous model weights, the implementation maintains an:
-
-```text
-Exponential Moving Average (EMA)
-```
-
-of the model.
-
-Validation is performed using the EMA model.
-
-This provides a more stable representation of the model state across training updates.
-
-The EMA decay is also warmed up during early training rather than immediately applying the full decay to randomly initialized weights.
-
----
-
-### Learning Rate Strategy
+### 5.3 Learning-Rate Strategy
 
 Different parts of the network use different learning rates.
 
-Default configuration:
+| Parameter group | Value |
+| --------------- | ----: |
+| Backbone        | 1e-4  |
+| Stem            | 2e-4  |
+| Transformer head | 5e-4 |
+| Weight decay    | 0.05  |
+| Layer-wise LR decay (LLRD) | 0.85 |
 
-```text
-Backbone      1e-4
-Stem          2e-4
-Transformer   5e-4
-Weight decay  0.05
-LLRD          0.85
-```
+Layer-wise decay makes earlier backbone layers change more conservatively than later ones. This protects the pretrained features while the task-specific Transformer head learns faster. The optimiser creates separate parameter groups for the stem, each backbone layer and the head.
 
-The backbone uses layer-wise learning-rate decay so that earlier layers change more conservatively than later layers.
+### 5.4 Cross-Validation
 
-This is useful because the backbone contains pretrained features while the Transformer head is largely task-specific.
+| Setting        | Value               |
+| -------------- | ------------------- |
+| Method         | StratifiedGroupKFold |
+| Folds          | 5                   |
+| Group          | Geographic region   |
+| Stratification | Target class        |
 
-The optimiser implementation creates separate parameter groups for the stem, backbone layers and head.
-
----
-
-### Cross-Validation Strategy
-
-The final system uses:
-
-```text
-5-fold StratifiedGroupKFold
-```
-
-with:
-
-```text
-group = geographic region
-stratification = target class
-```
-
-Each validation fold therefore contains regions not used for training in that fold.
-
-Example:
-
-```text
-Fold 0
-
-Training:
-R01 R02 R03 R04 ... R20
-
-Validation:
-R21 R22 R23
-```
-
-The exact region allocation is generated from the supplied metadata.
+Each validation fold contains only regions unseen during that fold's training. For example, fold 0 might train on regions R01 to R20 and validate on R21 to R23. The exact allocation is generated from the supplied metadata.
 
 ---
 
-### Out-of-Fold Predictions
+## 6. Inference and Post-Processing
 
-After each fold is trained, predictions are generated for the fold's validation samples.
+### 6.1 Out-of-Fold Predictions
 
-These predictions are stored as:
+After each fold is trained, predictions on its validation samples are saved as `oof_fold0.npz`, `oof_fold1.npz` and so on. These are combined into a complete OOF prediction set covering the full training data, which supports:
+
+- validation analysis under the grouped split (largely, though not perfectly, unbiased)
+- confusion-matrix analysis
+- per-class performance analysis
+- region-wise error analysis
+- class-bias tuning
+
+### 6.2 Test-Time Augmentation
+
+Each test image is evaluated under all eight dihedral views:
+
+| View | Transformation      |
+| ---: | ------------------- |
+| 1    | Original            |
+| 2    | Rotate 90°          |
+| 3    | Rotate 180°         |
+| 4    | Rotate 270°         |
+| 5    | Horizontal flip     |
+| 6    | Flip and rotate 90° |
+| 7    | Flip and rotate 180° |
+| 8    | Flip and rotate 270° |
+
+The final probability for each sample is the mean over all eight views.
+
+### 6.3 Fold Ensembling
+
+Each of the five fold models produces test probabilities. The final prediction is their mean, which reduces dependence on any single region split.
+
+### 6.4 OOF Class-Bias Tuning
+
+Class-specific offsets are added to the log-probabilities:
 
 ```text
-oof_fold0.npz
-oof_fold1.npz
-...
+adjusted_score(class) = log(P(class)) + bias(class)
 ```
 
-The OOF predictions are then combined into a complete prediction set covering the training data.
+The bias values are chosen by searching for the highest OOF Macro-F1. Two submissions are produced:
 
-This allows:
+| File                       | Description                |
+| -------------------------- | -------------------------- |
+| `submission_v2_nobias.csv` | Ensemble without bias tuning |
+| `submission_v2_bias.csv`   | Ensemble with tuned class biases |
 
-* unbiased-ish validation analysis under the chosen grouped split
-* confusion-matrix analysis
-* per-class performance analysis
-* region-wise error analysis
-* class-bias tuning
-
-The code reconstructs the complete OOF array from fold-level predictions.
+**Caution:** this is an in-sample optimisation on the OOF predictions, so the measured gain may not fully transfer to the leaderboard.
 
 ---
 
-### Test-Time Augmentation
+## 7. Getting Started
 
-At inference time, the image is transformed using all eight dihedral views:
-
-```text
-Original
-Rotate 90°
-Rotate 180°
-Rotate 270°
-Flip
-Flip + Rotate 90°
-Flip + Rotate 180°
-Flip + Rotate 270°
-```
-
-Predictions from all views are averaged.
-
-```text
-P_TTA = mean(P_1 ... P_8)
-```
-
-The inference implementation performs this averaging explicitly.
-
----
-
-### Fold Ensembling
-
-Each fold produces a probability distribution for each test sample.
-
-The final test probability is:
-
-```text
-P_ensemble =
-mean(P_fold0,
-     P_fold1,
-     ...,
-     P_fold4)
-```
-
-This reduces dependence on the particular region split of an individual model.
-
-The final implementation averages the saved fold probabilities before creating the submission.
-
----
-
-### OOF Class-Bias Tuning
-
-The OOF predictions are also used to tune class-specific log-probability offsets.
-
-For each class:
-
-```text
-Adjusted log probability
-=
-log(P_class) + bias_class
-```
-
-The bias values are selected by searching for an increase in OOF Macro-F1.
-
-This produces two submissions:
-
-```text
-submission_v2_nobias.csv
-submission_v2_bias.csv
-```
-
-#### The source itself warns that this is an in-sample optimisation on OOF predictions, so the apparent gain should not automatically be expected to transfer completely to the leaderboard.
-
-### Current Pipeline — Exact Flow
-
-The complete final pipeline can be summarised as:
-
-```text
-                     RAW DATA
-                        │
-                        ▼
-                Region extraction
-                        │
-                        ▼
-             StratifiedGroupKFold
-                        │
-          ┌─────────────┴─────────────┐
-          │           ...             │
-          ▼                           ▼
-       Fold 0                       Fold 4
-          │                           │
-          ▼                           ▼
-   Train-only stats           Train-only stats
-          │                           │
-          ▼                           ▼
-   Data augmentation          Data augmentation
-          │                           │
-          ▼                           ▼
-    ConvNeXt + ViT             ConvNeXt + ViT
-          │                           │
-          ▼                           ▼
-       EMA model                    EMA model
-          │                           │
-          ▼                           ▼
-     Best checkpoint             Best checkpoint
-          │                           │
-          └─────────────┬─────────────┘
-                        ▼
-                 OOF predictions
-                        │
-                        ▼
-                 Error analysis
-                        │
-                        ▼
-                Class-bias tuning
-                        │
-                        ▼
-                Test predictions
-                        │
-                        ▼
-                   8× TTA
-                        │
-                        ▼
-                 Fold ensemble
-                        │
-                        ▼
-                    Submission
-```
-
----
-
-## How to Use the Current Pipeline
-
-### Requirements
-
-Install:
+### 7.1 Requirements
 
 ```bash
 pip install numpy pandas scikit-learn torch torchvision
 ```
 
-For the final competition environment, the recommended practice is to use the exact versions recorded in `requirements.txt`.
+For the competition environment, install the exact versions pinned in `requirements.txt`.
 
----
+### 7.2 Dataset Layout
 
-### Dataset layout
+Place the following files in the `data/` directory:
 
-The current code expects:
+| File                    | Contents                           |
+| ----------------------- | ---------------------------------- |
+| `train_images.npy`      | Training images, shape (N, 4, 64, 64) |
+| `train_labels.npy`      | Training labels                    |
+| `train.csv`             | Training metadata, including region |
+| `test_images.npy`       | Test images, shape (N_test, 4, 64, 64) |
+| `test.csv`              | Test metadata                      |
+| `sample_submission.csv` | Submission format                  |
 
-```text
-data/
-├── train_images.npy
-├── train_labels.npy
-├── train.csv
-├── test_images.npy
-├── test.csv
-└── sample_submission.csv
-```
+The code validates the image shapes on load.
 
-Expected image shape:
+### 7.3 Configure the Data Directory
 
-```text
-train_images.npy
-(N, 4, 64, 64)
-
-test_images.npy
-(N_test, 4, 64, 64)
-```
-
-The code checks this shape explicitly.
-
----
-
-### Configure the Data Directory
-
-In the configuration:
+Set the data path in the configuration dictionary at the top of the script:
 
 ```python
 CFG = dict(
@@ -770,130 +378,45 @@ CFG = dict(
 )
 ```
 
-The repository version should avoid hard-coded personal paths.
+Avoid hard-coded personal paths in the repository version.
 
----
-
-### Run a Smoke Test
-
-Before training on the real dataset:
+### 7.4 Run a Smoke Test
 
 ```bash
 python src/geoshift_convnext_vit_v2.py smoke
 ```
 
-The smoke test creates a small synthetic dataset in the same file format expected by the real pipeline and executes the training/submission flow.
-
-A successful run ends with:
+This builds a small synthetic dataset in the expected format and runs the full training and submission flow. A successful run ends with:
 
 ```text
 SMOKE TEST PASSED — pipeline runs end-to-end.
 ```
 
-The current code implements this synthetic end-to-end test.
+### 7.5 Run Training
 
----
+| Purpose                | Command                                                    |
+| ---------------------- | ---------------------------------------------------------- |
+| Full five-fold training | `python src/geoshift_convnext_vit_v2.py train`            |
+| Single fold            | `python src/geoshift_convnext_vit_v2.py train --folds 0`   |
+| Selected folds         | `python src/geoshift_convnext_vit_v2.py train --folds 0 1 2` |
+| Limited epochs         | `python src/geoshift_convnext_vit_v2.py train --epochs 5`  |
 
-### Run Full Training
+Full training covers data loading, region extraction, five-fold cross-validation, checkpointing, OOF generation, test prediction, ensembling and submission creation. Running selected folds or fewer epochs is useful for debugging, hardware benchmarking, configuration checks and quick ablations.
 
-```bash
-python src/geoshift_convnext_vit_v2.py train
-```
+### 7.6 Experiment Presets
 
-This performs:
+Select a preset with `--preset <name>`, for example `python src/geoshift_convnext_vit_v2.py train --preset hires`.
 
-```text
-Data loading
-→ region extraction
-→ 5-fold CV
-→ model training
-→ checkpoint saving
-→ OOF generation
-→ test prediction
-→ ensemble
-→ submission creation
-```
+| Preset     | Description                                   |
+| ---------- | --------------------------------------------- |
+| `tuned`    | Default tuned model                           |
+| `hires`    | Stem stride 2, giving an 8×8 map and 64 tokens |
+| `perimage` | Per-image normalisation                       |
+| `gap`      | GAP classifier instead of the Transformer head |
+| `regbal`   | Region-balanced sampling                      |
+| `tau05`    | Lower logit-adjustment temperature            |
 
----
-
-### Run Selected Folds
-
-For a faster experiment:
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --folds 0
-```
-
-Multiple folds:
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --folds 0 1 2
-```
-
-This is useful when comparing configurations before committing to a complete five-fold run.
-
----
-
-### Limit the Number of Epochs
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --epochs 5
-```
-
-This is useful for:
-
-* debugging
-* hardware benchmarking
-* configuration checks
-* quick ablations
-
----
-
-### Run Different Model Presets
-
-The current pipeline contains several controlled experiment presets.
-
-#### Default tuned model
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --preset tuned
-```
-
-#### Higher-resolution feature representation
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --preset hires
-```
-
-#### Per-image normalisation
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --preset perimage
-```
-
-#### GAP classifier instead of Transformer
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --preset gap
-```
-
-#### Region-balanced sampling
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --preset regbal
-```
-
-#### Lower logit-adjustment temperature
-
-```bash
-python src/geoshift_convnext_vit_v2.py train --preset tau05
-```
-
-The presets are explicitly defined in the source.
-
----
-
-### Re-generate Test Predictions
+### 7.7 Regenerate Test Predictions
 
 Once fold checkpoints exist:
 
@@ -901,288 +424,153 @@ Once fold checkpoints exist:
 python src/geoshift_convnext_vit_v2.py predict
 ```
 
-This:
+This loads the saved checkpoints, generates test probabilities with the configured TTA, rebuilds the ensemble and writes the submission files.
 
-1. loads the saved fold checkpoints
-2. generates test probabilities
-3. applies the configured TTA
-4. rebuilds the ensemble
-5. writes the final submission files
+### 7.8 Output Files
 
----
+Outputs are written to a run directory such as `v2_tuned/`.
 
-### Output Files
+| File                                  | Description                                  |
+| ------------------------------------- | -------------------------------------------- |
+| `fold0.pth` to `fold4.pth`            | Best EMA checkpoint per fold                 |
+| `history_fold0.csv` to `history_fold4.csv` | Per-epoch training history              |
+| `oof_fold0.npz` to `oof_fold4.npz`    | Out-of-fold predictions per fold             |
+| `oof_confusion_matrix.csv`            | Confusion matrix from combined OOF predictions |
+| `oof_region_accuracy.csv`             | Accuracy per geographic region               |
+| `test_probs_fold0.npy` to `test_probs_fold4.npy` | Test probabilities per fold         |
+| `test_probs_ensemble.npy`             | Averaged ensemble probabilities              |
+| `submission_v2_nobias.csv`            | Submission without bias tuning               |
+| `submission_v2_bias.csv`              | Submission with bias tuning                  |
+| `ensemble_meta.json`                  | Ensemble metadata                            |
 
-The pipeline generates files such as:
-
-```text
-v2_tuned/
-├── fold0.pth
-├── fold1.pth
-├── ...
-├── history_fold0.csv
-├── history_fold1.csv
-├── ...
-├── oof_fold0.npz
-├── oof_fold1.npz
-├── ...
-├── oof_confusion_matrix.csv
-├── oof_region_accuracy.csv
-├── test_probs_fold0.npy
-├── test_probs_fold1.npy
-├── ...
-├── test_probs_ensemble.npy
-├── submission_v2_nobias.csv
-├── submission_v2_bias.csv
-└── ensemble_meta.json
-```
-
-The checkpoint stores the model configuration, fold, best epoch, validation score and normalization statistics required for later inference.
+Each checkpoint stores the model configuration, fold, best epoch, validation score and the normalisation statistics needed for inference.
 
 ---
 
-### Error Analysis
+## 8. Configuration Reference
 
-The repository includes analysis of:
+The main configuration is the `CFG` dictionary at the top of the training script.
 
-#### Per-class performance
-
-```text
-Precision
-Recall
-F1
-```
-
-#### Confusion matrix
-
-Which classes are systematically confused?
-
-#### Region-wise performance
-
-Which geographic regions are hardest?
-
-#### Training vs validation behaviour
-
-Does the model overfit the training regions?
-
-#### Failure examples
-
-Visualise:
-
-* confident wrong predictions
-* low-confidence predictions
-* recurring class confusions
-* difficult geographic regions
-
-The current pipeline already computes a confusion matrix and region-level accuracy from OOF predictions.
+| Parameter        | Default    | Description                         |
+| ---------------- | ---------- | ----------------------------------- |
+| `num_classes`    | 6          | Number of output classes            |
+| `n_folds`        | 5          | Cross-validation folds              |
+| `epochs`         | 30         | Maximum training epochs             |
+| `batch_size`     | 128        | Training batch size                 |
+| `lr_backbone`    | 1e-4       | Backbone learning rate              |
+| `lr_stem`        | 2e-4       | Stem learning rate                  |
+| `lr_head`        | 5e-4       | Transformer head learning rate      |
+| `weight_decay`   | 0.05       | AdamW weight decay                  |
+| `drop_path`      | 0.3        | Stochastic depth rate               |
+| `backbone_stages` | 3         | ConvNeXt stages used                |
+| `head_type`      | `"vit"`    | Classifier head type                |
+| `vit_dim`        | 384        | Transformer embedding dimension     |
+| `vit_heads`      | 6          | Attention heads                     |
+| `vit_layers`     | 2          | Transformer encoder layers          |
+| `use_indices`    | True       | Add NDVI and NDWI channels          |
+| `norm_mode`      | `"global"` | Normalisation mode                  |
+| `mixup_prob`     | 0.20       | MixUp probability                   |
+| `cutmix_prob`    | 0.10       | CutMix probability                  |
+| `test_tta`       | True       | Enable 8-way test-time augmentation |
 
 ---
 
-### Interpreting Model Failures
+## 9. Results
 
-A useful way to analyse a failure is:
+| Approach              | Validation Strategy | OOF Macro-F1 | Notes                          |
+| --------------------- | ------------------- | -----------: | ------------------------------ |
+| Baseline CNN          | Random split        | 0.53328      | Region leakage risk            |
+| ConvNeXt baseline     | Random split        | 0.65286      | Stronger backbone              |
+| Region-aware ConvNeXt | Grouped CV          | 0.68571      | More realistic estimate        |
+| ConvNeXt + ViT        | Grouped CV          | 0.77727      | Spatial token reasoning        |
+| + NDVI/NDWI           | Grouped CV          | 0.60839      | Spectral indices added         |
+| + Shift augmentation  | Grouped CV          | 0.73963      | Radiometric augmentation added |
+| Final ensemble        | Grouped CV          | 0.77256      | TTA and fold ensemble          |
 
-```text
-Wrong prediction
-      │
-      ├── Spectral ambiguity?
-      │
-      ├── Spatial ambiguity?
-      │
-      ├── Class imbalance?
-      │
-      ├── Region-specific appearance?
-      │
-      ├── Insufficient spatial resolution?
-      │
-      └── Annotation ambiguity?
-```
-
-This separates **model failure** from **information limitations in the input**.
-
-A misclassified sample is not necessarily evidence that the architecture is inadequate; some classes may genuinely overlap in their spectral/spatial signatures.
+Scores from the random split and the grouped CV are not directly comparable, because the random split allows regional leakage.
 
 ---
 
-### Configuration Reference
+## 10. Error Analysis
 
-The main configuration is stored in `CFG`.
+The pipeline already computes a confusion matrix and per-region accuracy from the OOF predictions. The analysis covers:
 
-Important parameters include:
+| Area                    | Question addressed                             |
+| ----------------------- | ---------------------------------------------- |
+| Per-class performance   | What are the precision, recall and F1 for each class? |
+| Confusion matrix        | Which classes are systematically confused?     |
+| Region-wise performance | Which geographic regions are hardest?          |
+| Training vs validation  | Does the model overfit the training regions?   |
+| Failure examples        | Which predictions are confidently wrong or low-confidence, and which confusions recur? |
 
-```python
-num_classes = 6
-n_folds = 5
-epochs = 30
-batch_size = 128
+### 10.1 Interpreting Failures
 
-lr_backbone = 1e-4
-lr_stem = 2e-4
-lr_head = 5e-4
+Each misclassification can be attributed to one or more likely causes:
 
-weight_decay = 0.05
-drop_path = 0.3
+1. Spectral ambiguity
+2. Spatial ambiguity
+3. Class imbalance
+4. Region-specific appearance
+5. Insufficient spatial resolution
+6. Annotation ambiguity
 
-backbone_stages = 3
-head_type = "vit"
-
-vit_dim = 384
-vit_heads = 6
-vit_layers = 2
-
-use_indices = True
-norm_mode = "global"
-
-mixup_prob = 0.20
-cutmix_prob = 0.10
-
-test_tta = True
-```
-
-The complete configuration is defined at the top of the training script.
+This separates model failures from limits in the information the input contains. A misclassified sample does not necessarily mean the architecture is inadequate, since some classes genuinely overlap in their spectral and spatial signatures.
 
 ---
 
-### Reproducibility
+## 11. Key Findings
 
-For every reported experiment, record:
-
-```text
-Git commit
-Python version
-PyTorch version
-Torchvision version
-GPU / accelerator
-Random seed
-Preset
-Fold IDs
-Epoch count
-OOF Macro-F1
-Leaderboard score
-```
-
-#### The training script uses a fixed seed and additionally offsets the seed by fold.
-
-### Results
-
-## Model comparison
-
-Add the actual measured results here:
-
-| Approach              | Validation Strategy | OOF Macro-F1 | Notes                       |
-| --------------------- | ------------------- | -----------: | --------------------------- |
-| Baseline CNN          | Random split        |      0.53328 | Region leakage risk         |
-| ConvNeXt baseline     | Random split        |      0.65286 | Stronger backbone           |
-| Region-aware ConvNeXt | Grouped CV          |      0.68571 | More realistic estimate     |
-| ConvNeXt + ViT        | Grouped CV          |      0.77727 | Spatial token reasoning     |
-| + NDVI/NDWI           | Grouped CV          |      0.60839 | Spectral feature enrichment |
-| + Shift augmentation  | Grouped CV          |      0.73963 | Better robustness           |
-| Final ensemble        | Grouped CV          |      0.77256 | TTA + fold ensemble         |
-
-**Important:** replace every placeholder with the actual measured result. Do not claim an improvement unless the corresponding experiment was actually run.
+| Finding                       | Explanation                                                                 |
+| ----------------------------- | --------------------------------------------------------------------------- |
+| Geographic validation matters | A random split does not test the competition's geographic generalisation requirement. |
+| Spatial representation matters | Giving the Transformer more than a handful of tokens makes attention meaningful. |
+| Spectral information matters  | NIR and derived indices carry information unavailable to RGB-only models.   |
+| Radiometric robustness matters | The model should not over-rely on illumination or region-specific intensity. |
+| Optimisation details matter   | Learning-rate scheduling, EMA and regularisation materially affect stability. |
+| Inference matters             | Fold ensembling and TTA add robustness beyond a single trained model.       |
 
 ---
 
-### Main Findings
+## 12. Limitations
 
-The main methodological findings from the development process are:
-
-#### Geographic validation matters
-
-A random split does not directly test the competition's geographic generalisation requirement.
-
-#### Spatial representation matters
-
-Giving the Transformer more than a handful of spatial tokens makes the attention mechanism more meaningful.
-
-#### Spectral information matters
-
-NIR and derived indices provide information unavailable to RGB-only models.
-
-#### Radiometric robustness matters
-
-The model should not over-rely on illumination or region-specific intensity distributions.
-
-#### Optimisation details matter
-
-Learning-rate scheduling, EMA and regularisation can materially affect training stability.
-
-#### Inference matters
-
-Fold ensembling and TTA provide a second level of robustness beyond the single trained model.
+| Limitation                  | Detail                                                                    |
+| --------------------------- | ------------------------------------------------------------------------- |
+| Computational cost          | Five-fold training with TTA costs far more than a single model.           |
+| OOF bias tuning             | The class-bias search is fitted on OOF predictions and can overstate the real gain. |
+| Dataset dependence          | The best features and augmentations may differ on another multispectral dataset. |
+| Limited spatial resolution  | At 64×64 pixels, some classes may remain inherently ambiguous.            |
+| Geographic grouping quality | The validity of grouped evaluation depends on the quality of the region metadata. |
 
 ---
 
-### Limitations
+## 13. Reproducibility
 
-This solution still has limitations.
+The training script uses a fixed random seed, offset by fold index. For every reported experiment, record:
 
-#### 1. Computational cost
-
-Five-fold training combined with TTA is considerably more expensive than a single model.
-
-#### 2. OOF bias tuning
-
-The class-bias search is optimised using OOF predictions and can overestimate the real-world gain.
-
-#### 3. Dataset dependence
-
-The best feature engineering and augmentation strategy may change for another multispectral dataset.
-
-#### 4. Limited spatial resolution
-
-At 64×64 pixels, some classes may remain inherently ambiguous.
-
-#### 5. Geographic grouping quality
-
-The quality of the region metadata directly affects the validity of the grouped evaluation.
+| Item                | Item                  |
+| ------------------- | --------------------- |
+| Git commit          | Random seed           |
+| Python version      | Preset                |
+| PyTorch version     | Fold IDs              |
+| Torchvision version | Epoch count           |
+| GPU or accelerator  | OOF Macro-F1          |
+|                     | Leaderboard score     |
 
 ---
 
-### Repository
+## 14. Summary
 
-The repository is organised so that a reviewer can move from:
+The final solution did not come from making the network larger. It came from an iterative cycle: build a model, observe where it fails, identify the cause, change the methodology or architecture, and re-evaluate under region-aware validation.
 
-```text
-README
-   ↓
-Methodology
-   ↓
-Source Code
-   ↓
-Experiments
-   ↓
-Error Analysis
-   ↓
-Final Results
-```
+The resulting system combines six elements:
 
-without needing to inspect the entire training script first.
+1. Region-aware evaluation
+2. Multispectral representation
+3. Spatial feature reasoning
+4. Shift-oriented augmentation
+5. Robust optimisation
+6. Ensemble inference
 
----
+### Recommended Reading Order
 
-## Final Takeaway
-
-The final solution was not obtained simply by making the network larger.
-
-The main development process was:
-
-```text
-Initial model
-     ↓
-Observed failure
-     ↓
-Identify cause
-     ↓
-Change methodology / architecture
-     ↓
-Evaluate under region-aware validation
-     ↓
-Repeat
-     ↓
-Final ensemble pipeline
-```
-
-The resulting system is therefore a combination of:
-
-**region-aware evaluation + multispectral representation + spatial feature reasoning + shift-oriented augmentation + robust optimisation + ensemble inference.**
+For reviewers: this README, then the methodology (Section 4), then the source code, then the experiments and error analysis, and finally the results.
