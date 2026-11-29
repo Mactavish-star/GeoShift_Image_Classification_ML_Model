@@ -30,7 +30,7 @@ warnings.filterwarnings("ignore")
 
 CFG = dict(
     # ---- paths -------------------------------------------------------------
-    data_dir=r"C:\Users\badri\OneDrive\Desktop\GIS-intra-iit\GeoShift\data",
+    data_dir=r".\data",
     out_subdir="v2_tuned",           # new folder: never mix fold files from different configs
     region_col=None,               # None = auto (region column, else R## extracted from the Id)
 
